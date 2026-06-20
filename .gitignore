@@ -1,0 +1,7 @@
+API/.env
+data/
+python/Lib/site-packages/
+python/Scripts/
+
+__pycache__/
+*.pyc
