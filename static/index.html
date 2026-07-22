@@ -1697,8 +1697,7 @@
                             </div>
                         </div>
                         <div class="connectivity-list" data-connectivity-source="github"></div>
-                    </button>
-                    <button id="update-source-modelscope" class="update-source-card" type="button" data-update-source="modelscope" onclick="setUpdateSource('modelscope')">
+                    <button id="update-source-modelscope" class="update-source-card" type="button" data-update-source="modelscope" onclick="setUpdateSource('modelscope')" style="display:none;">
                         <div class="update-source-head">
                             <div class="update-source-title">
                                 <strong>ModelScope 下载源</strong>
@@ -2695,8 +2694,7 @@
                 if(!serverChecked) {
                     const sources = appInfo.sources || {};
                     const candidates = [
-                        {source:'github', url:sources.github?.version_url || appInfo.version_url || ''},
-                        {source:'modelscope', url:sources.modelscope?.version_url || ''},
+                        {source:'github', url:sources.github?.version_url || appInfo.version_url || ''}
                     ].filter(item => item.url);
                     for(const item of candidates) {
                         try {

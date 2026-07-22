@@ -16,10 +16,10 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/lucide.js?v=2026.06.18.1779672342"></script>
-    <script src="/static/js/theme.js?v=2026.06.18.1780456238"></script>
-    <script src="/static/js/i18n.js?v=2026.06.18.1780902932"></script>
-    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.06.18.1781832239">
+    <script src="/static/vendor/js/lucide.js?v=2026.06.19.1781943135"></script>
+    <script src="/static/js/theme.js?v=2026.06.19.1781943135"></script>
+    <script src="/static/js/i18n.js?v=2026.06.19.1781943135"></script>
+    <link rel="stylesheet" href="/static/css/smart-canvas.css?v=2026.06.19.1781943135">
 </head>
 <body>
     <div id="shell" class="shell">
@@ -62,6 +62,14 @@
             </div>
         </div>
         <button class="smart-back" type="button" onclick="backToCanvasList()"><i data-lucide="arrow-left"></i><span data-i18n="canvas.backToList">返回画布列表</span></button>
+        <button class="smart-novel-import" type="button" onclick="openNovelImportModal()" style="position:absolute; left:180px; top:22px; z-index:20; height:40px; padding:0 14px; border-radius:999px; display:flex; align-items:center; gap:8px; color:var(--text); background:var(--panel); border:1px solid var(--line); box-shadow:0 16px 40px var(--shadow); backdrop-filter:blur(16px); font-size:12px; font-weight:850; cursor:pointer;">
+            <i data-lucide="sparkles" style="width:16px; height:16px;"></i>
+            <span>📂 导入小说</span>
+        </button>
+        <button class="smart-novel-export" type="button" onclick="exportNovelScript()" style="position:absolute; left:300px; top:22px; z-index:20; height:40px; padding:0 14px; border-radius:999px; display:flex; align-items:center; gap:8px; color:var(--text); background:var(--panel); border:1px solid var(--line); box-shadow:0 16px 40px var(--shadow); backdrop-filter:blur(16px); font-size:12px; font-weight:850; cursor:pointer;">
+            <i data-lucide="download" style="width:16px; height:16px;"></i>
+            <span>📥 导出脚本</span>
+        </button>
         <div id="smartTitle" class="smart-title" data-i18n="smart.title">智能画布</div>
         <div id="createMenu" class="create-menu">
             <div class="create-menu-grid">
@@ -403,9 +411,75 @@
                 </div>
             </div>
         </div>
+        <!-- 小说分镜导入弹窗 -->
+        <div id="novelImportModal" class="log-modal" onclick="closeNovelImportModal()">
+            <div class="log-panel" onclick="event.stopPropagation()" style="position: relative; width: 600px; max-width: 90%; max-height: 85vh; display: flex; flex-direction: column;">
+                <!-- 遮罩加载层 -->
+                <div id="novelLoadingOverlay" style="position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(4px); display: none; flex-direction: column; align-items: center; justify-content: center; z-index: 100; border-radius: 22px;">
+                    <div style="display: flex; flex-direction: column; align-items: center; gap: 1rem; text-align: center; padding: 1.5rem;">
+                        <!-- 旋转加载动画 -->
+                        <div style="width: 3rem; height: 3rem; border-width: 4px; border-style: solid; border-color: #3b82f6 transparent transparent transparent; border-radius: 9999px; animation: spin .8s linear infinite;"></div>
+                        <h3 style="color: #fff; font-size: 1.125rem; font-weight: 600; margin-top: 1rem;">AI 导演分析中</h3>
+                        <p id="novelOverlayProgressText" style="color: #93c5fd; font-size: 0.875rem; margin-top: 0.5rem; max-width: 24rem; line-height: 1.5;">正在初始化故事拆分任务...</p>
+                    </div>
+                </div>
+                <div class="log-head">
+                    <div class="log-title">导入小说并生成分镜</div>
+                    <button class="preview-icon-btn" type="button" onclick="closeNovelImportModal()" title="关闭"><i data-lucide="x" class="w-4 h-4"></i></button>
+                </div>
+                <div style="padding: 24px; flex-grow: 1; overflow-y: auto; color: var(--text); font-size: 13px; box-sizing: border-box;">
+                    <div style="margin-bottom: 16px;">
+                        <label style="display: block; font-size: 12px; font-weight: 700; margin-bottom: 8px; color: var(--text);">选择小说文件 (.txt / .md)</label>
+                        <input type="file" id="novelFileInput" accept=".txt,.md" style="width: 100%; font-size: 12px; color: var(--muted); cursor: pointer;">
+                    </div>
+                    <div style="margin-bottom: 16px;">
+                        <label style="display: block; font-size: 12px; font-weight: 700; margin-bottom: 8px; color: var(--text);">或者直接输入/粘贴故事内容</label>
+                        <textarea id="novelTextArea" placeholder="输入故事梗概、段落或完整小说内容..." style="width: 100%; height: 140px; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); color: var(--text); outline: none; box-sizing: border-box; resize: none; font-family: inherit; font-size: 13px;"></textarea>
+                    </div>
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px;">
+                        <div>
+                            <label style="display: block; font-size: 12px; font-weight: 700; margin-bottom: 8px; color: var(--text);">LLM 渠道</label>
+                            <select id="novelLlmProviderSelect" style="width: 100%; height: 38px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); color: var(--text); outline: none; box-sizing: border-box; font-size: 13px;"></select>
+                        </div>
+                        <div>
+                            <label style="display: block; font-size: 12px; font-weight: 700; margin-bottom: 8px; color: var(--text);">LLM 模型</label>
+                            <select id="novelLlmModelSelect" style="width: 100%; height: 38px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); color: var(--text); outline: none; box-sizing: border-box; font-size: 13px;"></select>
+                        </div>
+                    </div>
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px;">
+                        <div>
+                            <label style="display: block; font-size: 12px; font-weight: 700; margin-bottom: 8px; color: var(--text);">分镜镜头数量</label>
+                            <div style="display: flex; gap: 8px;">
+                                <select id="novelShotCountMode" style="flex: 1; height: 38px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); color: var(--text); outline: none; box-sizing: border-box; font-size: 13px;">
+                                    <option value="auto">智能自适应</option>
+                                    <option value="custom">手动指定</option>
+                                </select>
+                                <input type="number" id="novelShotCount" value="9" min="3" max="30" style="width: 80px; height: 38px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); color: var(--text); outline: none; box-sizing: border-box; font-size: 13px; display: none;">
+                            </div>
+                        </div>
+                        <div>
+                            <label style="display: block; font-size: 12px; font-weight: 700; margin-bottom: 8px; color: var(--text);">绘图引擎模式</label>
+                            <select id="novelImageEngine" style="width: 100%; height: 38px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); color: var(--text); outline: none; box-sizing: border-box; font-size: 13px;">
+                                <option value="generator">API 生成 (默认)</option>
+                                <option value="msgen">ModelScope 生成</option>
+                                <option value="comfy">ComfyUI 节点</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="novelProgress" style="display: none; margin-bottom: 16px; padding: 12px; background: rgba(59, 130, 246, 0.15); border: 1px solid rgba(59, 130, 246, 0.3); border-radius: 8px; font-size: 12px; color: #93c5fd;">
+                        <span id="novelProgressText">正在处理...</span>
+                    </div>
+                </div>
+                <div style="display: flex; justify-content: flex-end; gap: 10px; padding: 16px; border-top: 1px solid var(--line); background: var(--card);">
+                    <button style="height: 38px; padding: 0 16px; border-radius: 8px; background: var(--soft); color: var(--muted); border: 1px solid var(--line); font-size: 12px; font-weight: 700; cursor: pointer; transition: opacity 0.15s ease;" onmouseover="this.style.opacity=0.8" onmouseout="this.style.opacity=1" onclick="closeNovelImportModal()">取消</button>
+                    <button id="novelExportMdBtn" style="height: 38px; padding: 0 16px; border-radius: 8px; background: #059669; color: #fff; border: none; font-size: 12px; font-weight: 700; cursor: pointer; display: none; align-items: center; gap: 6px; transition: opacity 0.15s ease;" onmouseover="this.style.opacity=0.8" onmouseout="this.style.opacity=1" onclick="downloadMarkdownFile()"><i data-lucide="download" style="width: 14px; height: 14px;"></i>导出 .md 脚本</button>
+                    <button id="novelStartBtn" style="height: 38px; padding: 0 16px; border-radius: 8px; background: var(--strong); color: var(--strong-text); border: none; font-size: 12px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: opacity 0.15s ease;" onmouseover="this.style.opacity=0.8" onmouseout="this.style.opacity=1"><i data-lucide="sparkles" style="width: 14px; height: 14px;"></i>开始拆分</button>
+                </div>
+            </div>
+        </div>
         <div id="toast" class="toast"></div>
         <div id="mentionPreview" class="mention-preview"><img alt="preview"></div>
     </div>
-    <script src="/static/js/smart-canvas.js?v=2026.06.19.project-memory1"></script>
+    <script src="/static/js/smart-canvas.js?v=2026.06.19.1784666184"></script>
 </body>
 </html>

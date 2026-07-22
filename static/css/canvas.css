@@ -127,8 +127,8 @@ body.studio-theme-dark .canvas-meta-pop .emoji-option:hover { background:#263449
 .toolbar-items .tool-btn { flex:0 0 auto; white-space:nowrap; }
 .toolbar.collapsed .toolbar-items { display:none; }
 .toolbar-fixed { flex:0 0 auto; display:flex; gap:6px; align-items:center; }
-.toolbar-toggle i { transition:transform .18s var(--ease); }
-.toolbar.collapsed .toolbar-toggle i { transform:rotate(180deg); }
+.toolbar-toggle i, .toolbar-toggle svg { transition:transform .18s var(--ease); }
+.toolbar.collapsed .toolbar-toggle i, .toolbar.collapsed .toolbar-toggle svg { transform:rotate(180deg); }
 .toolbar .toolbar-toggle { width:24px; height:25px; min-width:24px; padding:0; border-radius:10px; }
 .toolbar .toolbar-log,
 .toolbar .toolbar-asset { width:auto; height:38px; min-width:38px; padding:0 12px; }
