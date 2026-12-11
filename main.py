@@ -551,6 +551,13 @@ def friendly_validation_error(errors):
 
 @app.exception_handler(RequestValidationError)
 async def request_validation_exception_handler(request: Request, exc: RequestValidationError):
+    if request.url.path == "/api/canvas-llm" and isinstance(exc.body, dict) and "diagnostics" in exc.body and exc.body["diagnostics"] is not False:
+        too_long = any(tuple(err.get("loc", ())) == ("body", "message") and
+                       err.get("type") in {"string_too_long", "value_error.any_str.max_length"} for err in exc.errors())
+        return JSONResponse(status_code=422, content={"detail": {
+            "code": "local_length_limit" if too_long else "invalid_request",
+            "max_message_chars": LLM_MESSAGE_MAX_LENGTH,
+        }})
     return JSONResponse(
         status_code=422,
         content={"detail": friendly_validation_error(exc.errors()), "errors": exc.errors()},
@@ -2498,6 +2505,7 @@ class CanvasLLMRequest(BaseModel):
     messages: List[Dict[str, Any]] = []
     provider: str = "comfly"
     ms_model: str = ""
+    diagnostics: bool = False
     images: List[str] = []   # 可以是 /output/*.png、/assets/*.png 本地路径 或 http(s) URL 或 data URL
     videos: List[str] = []   # 可以是 /output/*.mp4、/assets/*.mp4 本地路径 或 http(s) URL 或 data URL
 
@@ -12101,11 +12109,89 @@ async def canvas_video(payload: CanvasVideoRequest):
 
 # --- Canvas LLM ---
 
+def canvas_llm_error_sources(raw):
+    if not isinstance(raw, dict):
+        return []
+    inner = unwrap_apimart_response(raw)
+    envelopes = (raw,) if inner is raw else (inner, raw)
+    return [source for envelope in envelopes for source in (envelope.get("error"), envelope) if isinstance(source, dict)]
+
+
+def canvas_llm_upstream_failure(status, raw, retry_header=None):
+    # Treat the upstream body as evidence, not as a message safe to show to the user.
+    sources = canvas_llm_error_sources(raw)
+    retry_after = None
+    for hint in (retry_header, *(source.get("retry_after") for source in sources)):
+        if re.fullmatch(r"[0-9]{1,7}", str(hint)):
+            retry_after = int(hint)
+            break
+    signals = []
+    for source in sources:
+        signals.extend(source.get(key) for key in ("code", "type", "message", "detail", "error"))
+    if isinstance(raw, str):
+        signals.append(raw)
+    text = " ".join(str(value)[:1200].lower() for value in signals if isinstance(value, (str, int)))
+    if status in (504, 524):
+        code = "upstream_gateway_timeout"
+    elif status >= 500:
+        code = "upstream_gateway_error"
+    elif any(term in text for term in ("insufficient_quota", "insufficient quota", "quota_exceeded", "out of quota", "insufficient balance", "credit balance", "billing_hard_limit", "余额不足", "额度耗尽")):
+        code = "upstream_quota"
+    elif status == 429:
+        code = "upstream_rate_limit"
+    elif status == 413 or any(term in text for term in ("context_length_exceeded", "context_window_exceeded", "maximum context length", "context window", "too many input tokens", "input is too long", "上下文长度")):
+        code = "upstream_context_limit"
+    elif status in (401, 403):
+        code = "upstream_auth"
+    else:
+        code = "upstream_rejected"
+    return code, retry_after
+
+
+def canvas_llm_finish_reason(raw):
+    choices = raw.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    reason = str(choice.get("finish_reason") or choice.get("finishReason") or "").lower()
+    if reason in {"length", "max_tokens", "max_output_tokens", "model_length"}:
+        return "length"
+    if reason in {"stop", "content_filter", "tool_calls", "end_turn"}:
+        return reason
+    return "other" if reason else ""
+
+
+@app.get("/api/novel-import/limits")
+def novel_import_limits():
+    return {"max_message_chars": LLM_MESSAGE_MAX_LENGTH}
+
+
 @app.post("/api/canvas-llm")
 async def canvas_llm(payload: CanvasLLMRequest):
-    chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
-    # 判断协议：APIMart 异步 vs 标准 OpenAI
-    _llm_provider = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
+    started = time.monotonic()
+    model = payload.model
+    _llm_provider = {}
+
+    def diagnostic_meta():
+        return {
+            "provider": _llm_provider.get("id") or payload.provider,
+            "model": model,
+            "message_chars": len(payload.message),
+            "system_chars": len(payload.system_prompt),
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+        }
+
+    def diagnostic_error(status, code, retry_after=None):
+        detail = {"code": code, "diagnostics": diagnostic_meta()}
+        if retry_after is not None:
+            detail["retry_after"] = retry_after
+        return HTTPException(status_code=status, detail=detail)
+
+    try:
+        chat_base, chat_hdrs, model = resolve_chat_provider(payload.provider, payload.model, payload.ms_model)
+        _llm_provider = get_api_provider(payload.provider) if payload.provider not in ("modelscope",) else {}
+    except HTTPException as exc:
+        if payload.diagnostics:
+            raise diagnostic_error(exc.status_code, "provider_config") from exc
+        raise
     _is_apimart = is_apimart_provider(_llm_provider)
     system_prompt = (payload.system_prompt or "").strip()
     upstream_messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
@@ -12161,25 +12247,61 @@ async def canvas_llm(payload: CanvasLLMRequest):
             )
             response.raise_for_status()
             if not response.content:
+                if payload.diagnostics:
+                    raise diagnostic_error(502, "upstream_empty")
                 raise HTTPException(status_code=502, detail="上游接口返回了空响应")
             raw = response.json()
     except httpx.HTTPStatusError as exc:
+        if payload.diagnostics:
+            try:
+                error = exc.response.json()
+            except ValueError:
+                error = exc.response.text[:1200]
+            code, retry_after = canvas_llm_upstream_failure(exc.response.status_code, error, exc.response.headers.get("Retry-After"))
+            raise diagnostic_error(exc.response.status_code, code, retry_after) from exc
         body = exc.response.text or ""
         friendly = friendly_chat_error_detail(body, model, _llm_provider)
         raise HTTPException(status_code=exc.response.status_code, detail=friendly or f"上游接口错误：{body}") from exc
     except httpx.HTTPError as exc:
+        if payload.diagnostics:
+            if isinstance(exc, httpx.ReadTimeout):
+                code = "upstream_read_timeout"
+            elif isinstance(exc, httpx.TimeoutException):
+                code = "upstream_connection_timeout"
+            else:
+                code = "upstream_connection_error"
+            raise diagnostic_error(502, code) from exc
         raise HTTPException(status_code=502, detail=f"请求上游接口失败：{exc}") from exc
     except HTTPException:
         raise
     except Exception as exc:
+        if payload.diagnostics:
+            raise diagnostic_error(502, "upstream_response_format") from exc
         raise HTTPException(status_code=502, detail=f"解析上游响应失败：{exc}") from exc
+    raw_data = unwrap_apimart_response(raw) if isinstance(raw, dict) else {}
+    if payload.diagnostics and isinstance(raw, dict) and not raw_data.get("choices"):
+        status = next((int(value) for source in canvas_llm_error_sources(raw)
+                       for key in ("status", "status_code", "code")
+                       if re.fullmatch(r"[45][0-9]{2}", value := str(source.get(key)))), None)
+        if status or raw.get("error") or raw_data.get("error"):
+            code, retry_after = canvas_llm_upstream_failure(status or 400, raw, response.headers.get("Retry-After"))
+            raise diagnostic_error(status or 502, code, retry_after)
     try:
         text = text_from_chat_response(raw).strip() if isinstance(raw, dict) else ""
-        text = text or "接口返回了空回复。"
     except Exception as exc:
+        if payload.diagnostics:
+            raise diagnostic_error(502, "upstream_response_format") from exc
         raise HTTPException(status_code=502, detail=f"解析回复内容失败：{exc}") from exc
-    raw_data = unwrap_apimart_response(raw) if isinstance(raw, dict) else {}
-    return {"text": text, "model": model, "raw_usage": raw_data.get("usage")}
+    usage = raw_data.get("usage")
+    if not payload.diagnostics:
+        return {"text": text or "接口返回了空回复。", "model": model, "raw_usage": usage}
+    if isinstance(usage, dict):
+        usage = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens") if type(usage.get(key)) is int}
+    else:
+        usage = None
+    meta = diagnostic_meta()
+    meta.update(output_chars=len(text), finish_reason=canvas_llm_finish_reason(raw_data))
+    return {"text": text, "model": model, "raw_usage": usage, "diagnostics": meta}
 
 # --- 对话管理 ---
 

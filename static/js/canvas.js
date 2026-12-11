@@ -568,18 +568,19 @@ function providerById(id){
 function resolveProviderId(id){
     return providerById(id)?.id || 'comfly';
 }
-function chatApiProviders(){
-    const providers = (apiProviders.length ? apiProviders : defaultApiProviders())
+function chatApiProviders({allowLegacyFallback = true} = {}){
+    const providers = (apiProviders.length || !allowLegacyFallback ? apiProviders : defaultApiProviders())
         .filter(p => p.enabled !== false && (p.chat_models || []).length);
-    return providers.length ? providers : defaultApiProviders();
+    return providers.length || !allowLegacyFallback ? providers : defaultApiProviders();
 }
 function resolveChatProviderId(id){
     const providers = chatApiProviders();
     return providers.find(p => p.id === id)?.id || providers[0]?.id || 'comfly';
 }
-function chatProviderOptions(selectedId){
-    const selected = resolveChatProviderId(selectedId);
-    return chatApiProviders().map(provider => `<option value="${escapeHtml(provider.id)}" ${provider.id === selected ? 'selected' : ''}>${escapeHtml(provider.name || provider.id)}</option>`).join('');
+function chatProviderOptions(selectedId, options){
+    const providers = chatApiProviders(options);
+    const selected = providers.find(p => p.id === selectedId)?.id || providers[0]?.id;
+    return providers.map(provider => `<option value="${escapeHtml(provider.id)}" ${provider.id === selected ? 'selected' : ''}>${escapeHtml(provider.name || provider.id)}</option>`).join('');
 }
 function providerChatModels(providerId){
     const provider = apiProviders.find(p => p.id === providerId);
@@ -1009,12 +1010,14 @@ function applyViewport(){
     world.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
     scheduleMinimapRender();
 }
-function estimatedNodeRect(n){
-    const el = nodesEl?.querySelector?.(`.node[data-id="${CSS.escape(n.id)}"]`);
+function canvasNodeBounds(n, el){
     const size = defaultNodeSize(n.type);
     const w = el?.offsetWidth || n.w || size.w || 260;
     const h = el?.offsetHeight || n.h || size.h || 160;
     return {x:n.x || 0, y:n.y || 0, w, h};
+}
+function estimatedNodeRect(n){
+    return canvasNodeBounds(n, nodesEl?.querySelector?.(`.node[data-id="${CSS.escape(n.id)}"]`));
 }
 function currentWorldViewRect(){
     const rect = board.getBoundingClientRect();
@@ -1309,6 +1312,7 @@ async function saveCanvas(){
         if(currentCanvasTime) currentCanvasTime.textContent = formatCanvasTime(canvas.updated_at);
         setStatus('Saved');
         loadCanvasList(false);
+        return true;
     } catch(e) {
         setStatus('Save failed');
         console.error(e);
@@ -13964,457 +13968,69 @@ function escapeAttr(str){ return escapeHtml(str); }
 
 
 /* ===== 📥 小说自动分镜导入系统 (Novel Storyboard Importer) ===== */
-function openNovelImportModal() {
-    const modal = document.getElementById('novelImportModal');
-    if (!modal) return;
-    // 清空状态
-    document.getElementById('novelTextArea').value = '';
-    document.getElementById('novelFileInput').value = '';
-    document.getElementById('novelProgress').classList.add('hidden');
-    const overlay = document.getElementById('novelLoadingOverlay');
-    if (overlay) overlay.style.display = 'none';
-    const exportMdBtn = document.getElementById('novelExportMdBtn');
-    if (exportMdBtn) exportMdBtn.style.display = 'none';
-    window.lastImportedMarkdown = '';
-    // 初始化分镜镜头数量模式选择
-    const shotCountMode = document.getElementById('novelShotCountMode');
-    const shotCountInput = document.getElementById('novelShotCount');
-    if (shotCountMode && shotCountInput) {
-        shotCountMode.value = 'auto';
-        shotCountInput.classList.add('hidden');
-        shotCountMode.onchange = () => {
-            if (shotCountMode.value === 'custom') {
-                shotCountInput.classList.remove('hidden');
-            } else {
-                shotCountInput.classList.add('hidden');
-            }
-        };
-    }
-    
-    // 初始化大模型下拉菜单
-    const providerSelect = document.getElementById('novelLlmProviderSelect');
-    const modelSelect = document.getElementById('novelLlmModelSelect');
-    
-    const activeProvider = resolveChatProviderId();
-    const activeModel = resolveChatModel('', activeProvider);
-    
-    providerSelect.innerHTML = chatProviderOptions(activeProvider);
-    modelSelect.innerHTML = chatModelOptions(activeModel, activeProvider);
-    
-    providerSelect.onchange = () => {
-        const prov = providerSelect.value;
-        const defaultMod = resolveChatModel('', prov);
-        modelSelect.innerHTML = chatModelOptions(defaultMod, prov);
-    };
-    
-    // 绑定本地文件读取
-    const fileInput = document.getElementById('novelFileInput');
-    fileInput.onchange = (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-            document.getElementById('novelTextArea').value = ev.target.result;
-        };
-        reader.readAsText(file);
-    };
-    
-    // 绑定开始拆分按钮
-    const startBtn = document.getElementById('novelStartBtn');
-    startBtn.onclick = runNovelImport;
-    
-    modal.classList.add('open');
-    refreshIcons();
+
+const novelImportController = window.NovelStoryboard.createModal({
+    canvasKey: () => canvas?.id || '',
+    layout: window.NovelStoryboard.layouts.classic,
+    origin: () => defaultPoint(-500, -200),
+    occupiedRects: () => window.NovelStoryboard.measureImportRects(nodes, nodesEl?.querySelectorAll('.node[data-id]') ?? [], canvasNodeBounds),
+    focusImport: centerViewportOnWorldPoint,
+    resolveChatProviderId, resolveChatModel, chatModelOptions, refreshIcons,
+    chatProviderOptions: id => chatProviderOptions(id, {allowLegacyFallback: false}),
+    appendChapter: appendNovelChapter,
+    appendSummary: appendNovelSummary,
+    render,
+    save() {
+        clearTimeout(saveTimer);
+        localCanvasDirty = true;
+        setStatus('Saving...');
+        return saveCanvas();
+    },
+});
+
+function openNovelImportModal() { novelImportController.open(); }
+function closeNovelImportModal() { novelImportController.close(); }
+
+function appendNovelChapter({ number, reference, shots, start, basePoint, imageEngine }) {
+    const { chapterStep, layouts, note } = window.NovelStoryboard;
+    const layout = layouts.classic;
+    const y = basePoint.y + (number - 1) * chapterStep;
+    const nextNodes = [{ id: uid('pr'), type: 'prompt', ...note, x: basePoint.x + note.x, y, text: reference }];
+    const nextConnections = [];
+    shots.forEach((shot, i) => {
+        const x = basePoint.x + i * layout.stride;
+        const prId = uid('pr');
+        const genId = uid(imageEngine === 'generator' ? 'gen' : imageEngine);
+        const outId = uid('out');
+        const generator = { id: genId, type: imageEngine, x: x + 360, y: y + 60, inputs: [] };
+        if (imageEngine === 'generator') {
+            const provider = imageApiProviders()[0]?.id || 'comfly';
+            Object.assign(generator, {
+                apiProvider: provider, model: allImageModels(provider)[0] || 'stabilityai/stable-diffusion-xl-base-1.0',
+                ratio: 'horizontal', resolution: '1024x576',
+            });
+        } else if (imageEngine === 'msgen') {
+            Object.assign(generator, { msCustomModel: '', msgenModel: 'damo/synthetic_realistic_v1.0' });
+        } else {
+            generator.workflow = '';
+        }
+        nextNodes.push(
+            { id: prId, type: 'prompt', x: x + 20, y: y + 60, w: 310, h: 280, text: shot.prompt_zh || shot.prompt_en },
+            generator,
+            { id: outId, type: 'output', x: x + 770, y: y + 60, images: [] },
+            { id: uid('grp'), type: 'group', x, y, w: layout.rightEdge, h: 380,
+                title: `【${start + i}】章${number}-镜${i + 1}: ${shot.title} (${shot.shot_size} / ${shot.camera})`,
+                items: [prId, genId, outId] },
+        );
+        nextConnections.push({ id: uid('c'), from: prId, to: genId }, { id: uid('c'), from: genId, to: outId });
+    });
+    nodes.push(...nextNodes);
+    connections.push(...nextConnections);
 }
 
-function closeNovelImportModal() {
-    const modal = document.getElementById('novelImportModal');
-    if (modal) modal.classList.remove('open');
-}
-
-async function runNovelImport() {
-    const storyText = document.getElementById('novelTextArea').value.trim();
-    if (!storyText) {
-        alert('请输入故事内容或选择小说文件！');
-        return;
-    }
-    
-    let storyTitle = '故事分镜脚本';
-    let md = '';
-    
-    const provider = document.getElementById('novelLlmProviderSelect').value;
-    const model = document.getElementById('novelLlmModelSelect').value;
-    const shotCountMode = document.getElementById('novelShotCountMode').value;
-    const shotCount = parseInt(document.getElementById('novelShotCount').value) || 9;
-    const imageEngine = document.getElementById('novelImageEngine').value;
-    
-    const progressDiv = document.getElementById('novelProgress');
-    const progressText = document.getElementById('novelProgressText');
-    const overlay = document.getElementById('novelLoadingOverlay');
-    const overlayText = document.getElementById('novelOverlayProgressText');
-    
-    if (overlay) overlay.style.display = 'flex';
-    if (overlayText) overlayText.textContent = '正在呼叫 AI 导演进行故事分析，请稍候...';
-    progressDiv.classList.add('hidden');
-    
-    try {
-        let chapters = [];
-        const isLongStory = storyText.length >= 1200;
-        
-        if (isLongStory) {
-            if (overlayText) overlayText.textContent = '检测到故事较长，正在智能规划分章节结构，请稍候...';
-            
-            const splitterSystemPrompt = `You are an expert director. Your task is to analyze a long novel and split it into several logical chapters/scenes.
-For each chapter/scene, you will provide a title and extract/outline the part of the story text belonging to it.
-Output a valid JSON object matching this schema exactly, and nothing else. No markdown wrapping (like \`\`\`json), no preamble.
-
-Schema:
-{
-  "story_title": "String - The overall title of the story in Chinese",
-  "chapters": [
-    {
-      "chapter_number": 1,
-      "title": "String - Chapter/Scene Title in Chinese (中文描述，如：第一章：林中偶遇)",
-      "text_content": "String - The sub-text or summary of the plot belonging to this chapter (keep all key dialogue and visual actions, around 500-1500 words)"
-    }
-  ]
-}`;
-
-            const splitterUserPrompt = `Please split this novel into logical chapters/scenes (aim for 2 to 5 chapters/scenes depending on the length of the content):
-
-${storyText}`;
-
-            const response = await fetch('/api/canvas-llm', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    message: splitterUserPrompt,
-                    system_prompt: splitterSystemPrompt,
-                    model: model,
-                    provider: provider,
-                    messages: []
-                })
-            });
-            
-            if (!response.ok) {
-                const errData = await response.json().catch(() => ({}));
-                const errMsg = errData.detail || `状态码: ${response.status}`;
-                throw new Error(`规划章节结构失败，${errMsg}`);
-            }
-            
-            const data = await response.json();
-            let resultText = (data.text || '').trim();
-            if (resultText.startsWith('```')) {
-                resultText = resultText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-            }
-            
-            const splitData = JSON.parse(resultText);
-            if (!splitData.chapters || !Array.isArray(splitData.chapters) || splitData.chapters.length === 0) {
-                throw new Error('AI 未能规划出有效的章节结构');
-            }
-            
-            storyTitle = splitData.story_title || '故事分镜脚本';
-            chapters = splitData.chapters;
-            if (overlayText) overlayText.textContent = `故事共拆分为 ${chapters.length} 个章节。正在依次生成每一章的分镜卡片...`;
-        } else {
-            chapters = [{
-                chapter_number: 1,
-                title: '故事分镜',
-                text_content: storyText
-            }];
-        }
-        
-        md = `# 📖 《${storyTitle}》分镜脚本\n\n`;
-        
-        let accumulatedCharacters = [];
-        let accumulatedScenes = [];
-        let globalIndex = 1;
-        const basePoint = defaultPoint(-500, -200);
-        
-        for (let cIdx = 0; cIdx < chapters.length; cIdx++) {
-            const ch = chapters[cIdx];
-            if (overlayText) {
-                overlayText.textContent = isLongStory 
-                    ? `正在分析第 ${cIdx + 1}/${chapters.length} 章: ${ch.title}...`
-                    : '正在分析故事分镜，请稍候...';
-            }
-                
-            const chSystemPrompt = `You are an expert Storyboard Agent. Analyze this specific chapter of a story and break it down into a highly structured JSON storyboard.
-You MUST output a valid JSON object matching this schema exactly, and nothing else. No markdown wrapping (like \`\`\`json), no preamble.
-
-Schema:
-{
-  "characters": [
-    {
-      "name": "String - Character Name in Chinese",
-      "description": "String - Physical description in Chinese: age, clothing, look and feel"
-    }
-  ],
-  "scenes": [
-    {
-      "name": "String - Scene Name in Chinese",
-      "description": "String - Environment details in Chinese: lighting, time of day, atmosphere"
-    }
-  ],
-  "shots": [
-    {
-      "id": "shot_1",
-      "title": "String - Brief description of the moment/action in Chinese (中文分镜描述)",
-      "prompt_zh": "String - Detailed physical scene description in Chinese (no metaphors)",
-      "prompt_en": "String - Detailed visual prompt in English for image generator",
-      "shot_size": "String - WS/MS/CU/MCU/OTS",
-      "camera": "String - Static/Tracking/Pan/Tilt/Zoom"
-    }
-  ]
-}`;
-
-            const referenceContext = accumulatedCharacters.length 
-                ? `Previously identified characters (maintain consistency):\n${JSON.stringify(accumulatedCharacters, null, 2)}` 
-                : '';
-                
-            const targetShotCountStr = shotCountMode === 'auto'
-                ? 'an appropriate number of shots (typically 4 to 8 shots for this section)'
-                : `exactly ${Math.max(3, Math.round(shotCount / chapters.length))} shots`;
-
-            const chUserPrompt = `${referenceContext}
-
-Please parse this chapter into ${targetShotCountStr}:
-
-Chapter Title: ${ch.title}
-Chapter Content:
-${ch.text_content}`;
-
-            const response = await fetch('/api/canvas-llm', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    message: chUserPrompt,
-                    system_prompt: chSystemPrompt,
-                    model: model,
-                    provider: provider,
-                    messages: []
-                })
-            });
-            
-            if (!response.ok) {
-                const errData = await response.json().catch(() => ({}));
-                const errMsg = errData.detail || `状态码: ${response.status}`;
-                throw new Error(`分析第 ${cIdx + 1} 章失败，${errMsg}`);
-            }
-            
-            const data = await response.json();
-            let resultText = (data.text || '').trim();
-            if (resultText.startsWith('```')) {
-                resultText = resultText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-            }
-            
-            const storyboardData = JSON.parse(resultText);
-            if (!storyboardData.shots || !Array.isArray(storyboardData.shots) || storyboardData.shots.length === 0) {
-                throw new Error(`AI 未返回第 ${cIdx + 1} 章有效的分镜列表`);
-            }
-            
-            (storyboardData.characters || []).forEach(newC => {
-                if (!accumulatedCharacters.some(oldC => oldC.name === newC.name)) {
-                    accumulatedCharacters.push(newC);
-                }
-            });
-            
-            (storyboardData.scenes || []).forEach(newS => {
-                if (!accumulatedScenes.some(oldS => oldS.name === newS.name)) {
-                    accumulatedScenes.push(newS);
-                }
-            });
-            
-            const rowY = basePoint.y + cIdx * 500;
-            
-            let rowRefText = `【第 ${cIdx + 1} 章: ${ch.title}】\n\n${ch.text_content}\n\n`;
-            if (storyboardData.characters?.length) {
-                rowRefText += `【本章人设】\n` + storyboardData.characters.map(c => `• ${c.name}: ${c.description}`).join('\n') + `\n\n`;
-            }
-            if (storyboardData.scenes?.length) {
-                rowRefText += `【本章场景】\n` + storyboardData.scenes.map(s => `• ${s.name}: ${s.description}`).join('\n');
-            }
-            
-            const rowRefNode = {
-                id: uid('pr'),
-                type: 'prompt',
-                x: basePoint.x - 680,
-                y: rowY,
-                w: 600,
-                h: 380,
-                text: rowRefText
-            };
-            nodes.push(rowRefNode);
-            
-            md += `## 🎬 第 ${cIdx + 1} 章: ${ch.title}\n\n`;
-            md += `> **本章梗概**：${ch.text_content}\n\n`;
-            md += `### 📌 本章分镜明细\n\n`;
-            md += `| 序号 | 分镜标题 / 画面动作 | 景别 | 运镜 | 画面提示词 (Prompt) |\n`;
-            md += `| :--- | :--- | :--- | :--- | :--- |\n`;
-            
-            storyboardData.shots.forEach((shot, sIdx) => {
-                const group_x = basePoint.x + sIdx * 1350;
-                const group_y = rowY;
-                
-                const prId = uid('pr');
-                const promptNode = {
-                    id: prId,
-                    type: 'prompt',
-                    x: group_x + 20,
-                    y: group_y + 60,
-                    w: 310,
-                    h: 280,
-                    text: shot.prompt_zh || shot.prompt_en
-                };
-                
-                const genId = uid(imageEngine === 'generator' ? 'gen' : imageEngine);
-                let imageEngineNode = {};
-                if (imageEngine === 'generator') {
-                    const providerId = imageApiProviders()[0]?.id || 'comfly';
-                    const activeModel = allImageModels(providerId)[0] || 'stabilityai/stable-diffusion-xl-base-1.0';
-                    imageEngineNode = {
-                        id: genId,
-                        type: 'generator',
-                        x: group_x + 360,
-                        y: group_y + 60,
-                        apiProvider: providerId,
-                        model: activeModel,
-                        ratio: 'horizontal',
-                        resolution: '1024x576',
-                        inputs: []
-                    };
-                } else if (imageEngine === 'msgen') {
-                    imageEngineNode = {
-                        id: genId,
-                        type: 'msgen',
-                        x: group_x + 360,
-                        y: group_y + 60,
-                        msCustomModel: '',
-                        msgenModel: 'damo/synthetic_realistic_v1.0',
-                        inputs: []
-                    };
-                } else if (imageEngine === 'comfy') {
-                    imageEngineNode = {
-                        id: genId,
-                        type: 'comfy',
-                        x: group_x + 360,
-                        y: group_y + 60,
-                        workflow: '',
-                        inputs: []
-                    };
-                }
-                
-                const outId = uid('out');
-                const outNode = {
-                    id: outId,
-                    type: 'output',
-                    x: group_x + 770,
-                    y: group_y + 60,
-                    images: []
-                };
-                
-                const grpId = uid('grp');
-                const grpNode = {
-                    id: grpId,
-                    type: 'group',
-                    x: group_x,
-                    y: group_y,
-                    w: 1280,
-                    h: 380,
-                    title: `【${globalIndex}】章${cIdx+1}-镜${sIdx+1}: ${shot.title} (${shot.shot_size} / ${shot.camera})`,
-                    items: [prId, genId, outId]
-                };
-                
-                const titleEscaped = (shot.title || '').replace(/\|/g, '\\|');
-                const promptEscaped = (shot.prompt_zh || shot.prompt_en || '').replace(/\|/g, '\\|').replace(/\n/g, '<br>');
-                md += `| 【${globalIndex}】 | ${titleEscaped} | ${shot.shot_size || 'WS'} | ${shot.camera || 'STATIC'} | ${promptEscaped} |\n`;
-
-                globalIndex++;
-                
-                nodes.push(promptNode);
-                nodes.push(imageEngineNode);
-                nodes.push(outNode);
-                nodes.push(grpNode);
-                
-                connections.push({ id: uid('c'), from: prId, to: genId });
-                connections.push({ id: uid('c'), from: genId, to: outId });
-            });
-            
-            md += `\n---\n\n`;
-            
-            render();
-            scheduleSave();
-        }
-        
-        // 4. 创建小说全局人物与场景汇总卡片作为全局参考
-        let globalRefText = `# 📖 《故事全局汇总表》\n\n`;
-        globalRefText += `## 👥 全局角色人设表\n`;
-        if (accumulatedCharacters.length > 0) {
-            accumulatedCharacters.forEach(c => {
-                globalRefText += `• **${c.name}**：${c.description}\n`;
-            });
-        } else {
-            globalRefText += `（无）\n`;
-        }
-        
-        globalRefText += `\n## 🗺️ 全局环境场景表\n`;
-        if (accumulatedScenes.length > 0) {
-            accumulatedScenes.forEach(s => {
-                globalRefText += `• **${s.name}**：${s.description}\n`;
-            });
-        } else {
-            globalRefText += `（无）\n`;
-        }
-        
-        const globalRefNode = {
-            id: uid('pr'),
-            type: 'prompt',
-            x: basePoint.x - 680,
-            y: basePoint.y - 450,
-            w: 600,
-            h: 400,
-            text: globalRefText
-        };
-        nodes.push(globalRefNode);
-        
-        md += `## 👥 全局角色人设表\n\n`;
-        if (accumulatedCharacters.length > 0) {
-            accumulatedCharacters.forEach(c => {
-                md += `* **${c.name}**：${c.description}\n`;
-            });
-        } else {
-            md += `（无）\n`;
-        }
-        md += `\n`;
-        
-        md += `## 🗺️ 全局环境场景表\n\n`;
-        if (accumulatedScenes.length > 0) {
-            accumulatedScenes.forEach(s => {
-                md += `* **${s.name}**：${s.description}\n`;
-            });
-        } else {
-            md += `（无）\n`;
-        }
-        
-        window.lastImportedMarkdown = md;
-        window.lastImportedTitle = storyTitle;
-        
-        render();
-        scheduleSave();
-        
-        if (overlay) overlay.style.display = 'none';
-        progressDiv.classList.remove('hidden');
-        progressText.textContent = '🎉 故事分镜拆分成功！您可以点击下方按钮导出 .md 脚本。';
-        const exportMdBtn = document.getElementById('novelExportMdBtn');
-        if (exportMdBtn) exportMdBtn.style.display = 'flex';
-        
-    } catch (err) {
-        console.error('小说分镜拆分失败:', err);
-        if (overlay) overlay.style.display = 'none';
-        progressDiv.classList.remove('hidden');
-        progressText.textContent = `拆分失败: ${err.message}`;
-        alert(`小说分镜拆分发生错误: ${err.message}`);
-    }
+function appendNovelSummary({ basePoint, reference }) {
+    const { summary } = window.NovelStoryboard;
+    nodes.push({ id: uid('pr'), type: 'prompt', ...summary, x: basePoint.x + summary.x, y: basePoint.y + summary.y, text: reference });
 }
 
 function downloadMarkdownFile() {

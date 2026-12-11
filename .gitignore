@@ -5,3 +5,10 @@ python/Scripts/
 
 __pycache__/
 *.pyc
+
+# Local tooling, backups, and runtime user data
+.codegraph/
+备份/
+assets/
+history.json
+
