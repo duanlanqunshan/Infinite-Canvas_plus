@@ -72,6 +72,8 @@
         "novel.saving": { zh: "正在保存第 {chapter} 章到画布…", en: "Saving chapter {chapter} to the canvas…" },
         "novel.complete": { zh: "分镜完成：{chapters} 章，{shots} 个镜头。", en: "Storyboard saved: {chapters} chapter(s), {shots} shot(s)." },
         "novel.shotMinimum": { zh: "当前原文需要分为 {count} 段。请至少指定 {count} 个镜头，或切换到智能自适应，以免跳过段落。", en: "The text requires {count} segments. Choose at least {count} shots or use Auto to preserve the whole story." },
+        "novel.shotTableMismatch": { zh: "检测到分镜表共 {detected} 行，与手动指定的 {requested} 个镜头不一致。请使用智能自适应，或将镜头数指定为 {detected}。", en: "The storyboard table has {detected} rows, which does not match the {requested} shots you set. Use Auto, or set exactly {detected}." },
+        "novel.shotRowTooLong": { zh: "分镜表第 {row} 行约 {chars} 字，单行就超过单次请求可容纳的文本量。请缩短该行后重试。", en: "Storyboard table row {row} is about {chars} characters and cannot fit in a single request even alone. Shorten it and retry." },
         "novel.shotRange": { zh: "请填写 3–{max} 之间的整数镜头数。", en: "Enter a whole number from 3 to {max}." },
         "novel.largeImportConfirm": { zh: "本次计划 {chapters} 章、{shots} 镜，预计 {requests} 次模型请求（不含重试）。确认开始？", en: "Plan: {chapters} chapters, {shots} shots, and about {requests} model requests before retries. Start import?" },
         "novel.largeImportDeclined": { zh: "未开始导入，未发出模型请求。可调整文稿或镜头数后重试。", en: "Import was not started. No model requests were sent. You can adjust the text or shot count and try again." },

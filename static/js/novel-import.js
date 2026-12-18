@@ -80,7 +80,163 @@
         return parts;
     }
 
+    // A pasted Markdown storyboard table (镜号 column + separator row) is an explicit shot
+    // list: every row must become exactly one shot, never be re-counted by the prose density
+    // formula. Detection is conservative — anything besides the table, blank lines and
+    // headings falls back to the prose planner so mixed documents are never silently rebuilt.
+    function shotTableTitle(line) {
+        const title = line.trim().replace(/^#{1,6}\s+/, '').trim();
+        return /^(?:[A-Za-z]+\d*[-_ ]+)?(?:分镜表|分镜脚本|镜头表|storyboard(?:\s+table)?)(?:\.md)?$/i.test(title) ? title : '';
+    }
+
+    function markdownCells(line) {
+        const value = line.trim();
+        if (!value.includes('|')) return null;
+        const cells = [];
+        let cell = '';
+        let escaped = false;
+        for (const char of value) {
+            if (escaped) { cell += char; escaped = false; continue; }
+            if (char === '\\') { escaped = true; cell += char; continue; }
+            if (char === '|') { cells.push(cell.trim()); cell = ''; continue; }
+            cell += char;
+        }
+        cells.push(cell.trim());
+        if (!cells[0]) cells.shift();
+        if (cells.length && !cells.at(-1)) cells.pop();
+        return cells.length > 1 ? cells : null;
+    }
+
+    // Accept outer-pipe-free Markdown, missing separators and table notes. Only rows whose
+    // first cell is an explicit shot ID consume a shot number; notes stay in chapter.text.
+    function parseMarkdownShotTable(lines, shotId) {
+        const isShotRow = line => {
+            const cells = markdownCells(line);
+            return Boolean(cells && shotId.test(cells[0]));
+        };
+        const isNoteRow = line => {
+            const cells = markdownCells(line);
+            return Boolean(cells && /^(?:备注|说明|注释|制作说明|note|notes)$/i.test(cells[0]));
+        };
+        for (let first = 0; first < lines.length; first++) {
+            if (!isShotRow(lines[first])) continue;
+            const width = markdownCells(lines[first]).length;
+            let start = first;
+            while (start > 0) {
+                const previous = lines[start - 1];
+                if (!previous.trim()) { start--; continue; }
+                const cells = markdownCells(previous);
+                if (cells && cells.length === width) { start--; continue; }
+                break;
+            }
+            let end = first + 1;
+            while (end < lines.length) {
+                const line = lines[end];
+                if (!line.trim() || isShotRow(line) || isNoteRow(line)) { end++; continue; }
+                break;
+            }
+            const stray = lines.some((line, index) => (index < start || index >= end)
+                && line.trim() && !/^\s*#{1,6}\s/.test(line) && !shotTableTitle(line));
+            if (stray) continue;
+            const firstShot = lines.findIndex((line, index) => index >= start && index < end && isShotRow(line));
+            const title = lines.slice(0, start).map(shotTableTitle).find(Boolean)
+                || lines.slice(0, start).find(line => /^\s*#{1,6}\s+\S/.test(line))?.replace(/^\s*#{1,6}\s+/, '').trim();
+            return {
+                title: clip(title || '', 48) || '分镜表',
+                headerText: lines.slice(start, firstShot).filter(line => line.trim()).map(line => line.trim()).join('\n'),
+                rows: lines.slice(start, end).filter(isShotRow).map(line => line.trim()),
+            };
+        }
+        return null;
+    }
+
+    function parseShotTable(text) {
+        const lines = text.split(/\r?\n/);
+        const shotId = /^(?:[A-Za-z]{1,8}\d+(?:[-_.]\d+)*|镜头?\s*[0-9０-９一二三四五六七八九十]+|【\d+】|\d+)$/;
+        // Copying a rendered Markdown table from a viewer often puts TSV (tabs) on the
+        // clipboard, with both the pipe separators and Markdown separator row removed.
+        // Recognize that form by its 镜号 header and consistently numbered first column.
+        for (let i = 0; i < lines.length; i++) {
+            const headerCells = lines[i].split('\t').map(cell => cell.trim());
+            if (headerCells.length < 2 || !headerCells[0].includes('镜号')) continue;
+            let end = i + 1;
+            while (end < lines.length && !lines[end].trim()) end++;
+            if (end < lines.length) {
+                const separatorCells = lines[end].split('\t').map(cell => cell.trim());
+                if (separatorCells.length === headerCells.length && separatorCells.every(cell => /^:?-{2,}:?$/.test(cell))) end++;
+            }
+            const rows = [];
+            for (; end < lines.length; end++) {
+                const value = lines[end].trim();
+                if (!value) break;
+                const cells = value.split('\t').map(cell => cell.trim());
+                if (cells.length !== headerCells.length || !shotId.test(cells[0]) || cells.slice(1).every(cell => !cell)) break;
+                rows.push(`| ${cells.join(' | ')} |`);
+            }
+            if (rows.length) {
+                const stray = lines.some((line, index) => index !== i && (index < i || index >= end)
+                    && line.trim() && !/^\s*#{1,6}\s/.test(line) && !shotTableTitle(line));
+                if (!stray) {
+                    const title = lines.slice(0, i).map(shotTableTitle).find(Boolean)
+                        || lines.slice(0, i).find(line => /^\s*#{1,6}\s+\S/.test(line))?.replace(/^\s*#{1,6}\s+/, '').trim();
+                    return {
+                        title: clip(title || '', 48) || '分镜表',
+                        headerText: `| ${headerCells.join(' | ')} |`,
+                        rows,
+                    };
+                }
+            }
+        }
+        return parseMarkdownShotTable(lines, shotId);
+    }
+
+    function planTableChapter(table, text, limit) {
+        const sourceLimit = limit - 280;
+        const total = table.rows.length;
+        const headerSize = size(table.headerText) + 1;
+        const batches = [];
+        let next = 1;
+        let rows = [];
+        let rowsSize = 0;
+        const flush = () => {
+            if (!rows.length) return;
+            batches.push({
+                part: table.headerText ? `${table.headerText}\n${rows.join('\n')}` : rows.join('\n'),
+                partIndex: 1,
+                table: true,
+                numbers: Array.from({ length: rows.length }, (_, i) => next + i),
+                partStart: 1,
+                partShots: total,
+            });
+            next += rows.length;
+            rows = [];
+            rowsSize = 0;
+        };
+        table.rows.forEach((row, i) => {
+            const rowSize = size(row) + 1;
+            if (headerSize + rowSize > sourceLimit) {
+                throw new ImportError('shot_row_too_long', {
+                    message: trf('novel.shotRowTooLong', { row: i + 1, chars: size(row) }),
+                });
+            }
+            if (rows.length >= SHOTS_PER_BATCH || headerSize + rowsSize + rowSize > sourceLimit) flush();
+            rows.push(row);
+            rowsSize += rowSize;
+        });
+        flush();
+        return { title: table.title, text, batches, totalShots: total, shots: new Map(), characters: new Map(), scenes: new Map() };
+    }
+
     function planChapters(text, limit, requested) {
+        const table = parseShotTable(text);
+        if (table) {
+            if (requested !== null && requested !== table.rows.length) {
+                throw new ImportError('shot_count', {
+                    message: trf('novel.shotTableMismatch', { detected: table.rows.length, requested }),
+                });
+            }
+            return [planTableChapter(table, text, limit)];
+        }
         // Keep every source span, including any prologue before the first recognized heading.
         const headings = [...text.matchAll(HEADING)];
         const sourceLimit = limit - 280;
@@ -180,7 +336,7 @@
         const from = Math.floor(100 * (batch.numbers[0] - batch.partStart) / batch.partShots);
         const to = Math.ceil(100 * (batch.numbers.at(-1) - batch.partStart + 1) / batch.partShots);
         const prefix = `章节：${clip(chapter.title, 48)}\n文本段：${batch.partIndex}\n本批只返回 ${batch.numbers.length} 条分镜，镜头编号：${batch.numbers.join('、')}。shots 数组须使用这些编号，不要返回整章或已完成的镜头。\n剧情进度：本批约覆盖本段 ${from}%–${to}%；按原文情节先后推进。\n`;
-        const body = `\n正文：\n${batch.part}`;
+        const body = `\n${batch.table ? '分镜表' : '正文'}：\n${batch.part}`;
         let room = Math.min(240, job.limit - size(prefix) - size(body));
         if (room < 0) throw new ImportError('local_length_limit');
         let notes = '';

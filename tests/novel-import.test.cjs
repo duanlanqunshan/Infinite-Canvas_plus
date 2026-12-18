@@ -1032,3 +1032,231 @@ for (const page of ['canvas', 'smart-canvas']) {
         assert.deepEqual(ui.nodes.map(node => node.id), cards, 'Done must not create or remove cards');
     });
 }
+
+/* ===== 显式分镜表（Markdown shot table）导入 ===== */
+
+function shotTable(count, { escapedPipeRow = 0 } = {}) {
+    const lines = [
+        '# 分镜表', '',
+        '| 镜号 | 时间码 | 景别运镜 | 画面与动作 | 台词与音效 | 特效 |',
+        '|---|---|---|---|---|---|',
+    ];
+    for (let i = 1; i <= count; i++) {
+        const id = `E02-${String(i).padStart(2, '0')}`;
+        const dialogue = escapedPipeRow === i ? '台词A \\| 台词B' : `音效 ${i}`;
+        lines.push(`| ${id} | 00:00 | 特写 / 固定 | 画面动作 ${i} | ${dialogue} | 无 |`);
+    }
+    return lines.join('\n') + '\n';
+}
+
+function renderedShotTable(count) {
+    return shotTable(count).split(/\r?\n/).filter(line => line.startsWith('|') && !/^\|[\s:-]+\|?$/.test(line.trim()))
+        .map(line => line.trim().slice(1, -1).split('|').map(cell => cell.trim()).join('\t')).join('\n') + '\n';
+}
+
+function tableFixture(page, extra = {}) {
+    const requests = [];
+    const ui = fixture(page, async (url, options) => {
+        if (!options) return reply(200, { max_message_chars: 20000 });
+        const payload = JSON.parse(options.body);
+        requests.push(payload);
+        const numbers = payload.message.match(/镜头编号：([0-9、]+)。/)[1].split('、').map(Number);
+        const result = storyboard(numbers.length);
+        result.shots.forEach((shot, i) => { shot.shot_number = numbers[i]; });
+        return reply(200, { text: JSON.stringify(result), diagnostics: { finish_reason: 'stop' } });
+    }, extra);
+    return { ui, requests };
+}
+
+test('a nine-row storyboard table imports every row in auto mode as batches of four', async () => {
+    const { ui, requests } = tableFixture('smart-canvas');
+    ui.element('novelTextArea').value = shotTable(9, { escapedPipeRow: 3 });
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 9);
+    assert.deepEqual(requests.map(payload => payload.message.match(/镜头编号：([^。]+)/)[1]),
+        ['1、2、3、4', '5、6、7、8', '9']);
+    assert.match(requests[0].message, /\| E02-01 \|/);
+    assert.ok(requests[0].message.includes('台词A \\| 台词B'), 'escaped pipes reach the model verbatim');
+    assert.doesNotMatch(requests[0].message, /E02-05/);
+    assert.match(requests[1].message, /E02-05/);
+    assert.doesNotMatch(requests[1].message, /E02-01|E02-09/);
+    assert.match(requests[2].message, /E02-09/);
+    assert.doesNotMatch(requests[2].message, /E02-01|E02-05/);
+    assert.match(ui.element('novelProgressText').textContent, /分镜完成：1 章，9 个镜头/);
+});
+
+test('a nine-row table copied as TSV without Markdown pipes still imports all nine rows', async () => {
+    const { ui, requests } = tableFixture('smart-canvas');
+    ui.element('novelTextArea').value = renderedShotTable(9);
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 9);
+    assert.deepEqual(requests.map(payload => payload.message.match(/镜头编号：([^。]+)/)[1]),
+        ['1、2、3、4', '5、6、7、8', '9']);
+    assert.match(ui.element('novelProgressText').textContent, /分镜完成：1 章，9 个镜头/);
+});
+
+test('pasted Markdown shot rows import without a separator row or Markdown heading', async () => {
+    const { ui, requests } = tableFixture('smart-canvas');
+    ui.element('novelTextArea').value = shotTable(9).split(/\r?\n/)
+        .filter(line => !/^\|[\s:-]+\|?$/.test(line.trim()))
+        .join('\n').replace('# 分镜表', 'E02 分镜表');
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 9);
+    assert.deepEqual(requests.map(payload => payload.message.match(/镜头编号：([^。]+)/)[1]),
+        ['1、2、3、4', '5、6、7、8', '9']);
+    assert.match(ui.element('novelProgressText').textContent, /分镜完成：1 章，9 个镜头/);
+});
+
+test('Markdown tables without outer pipes still import every explicit shot row', async () => {
+    const { ui, requests } = tableFixture('canvas');
+    ui.element('novelTextArea').value = shotTable(9).split(/\r?\n/).map(line => {
+        const value = line.trim();
+        return value.startsWith('|') ? value.replace(/^\|\s?/, '').replace(/\s?\|$/, '') : line;
+    }).join('\n');
+    ui.element('novelShotCount').value = '9';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 9);
+    assert.equal(requests.length, 3);
+    assert.ok(requests.every(payload => payload.message.includes('\n分镜表：\n')), 'must use table planning, not a coincidental prose count');
+});
+
+test('a trailing table note is preserved as source but is not counted as a shot', async () => {
+    const { ui, requests } = tableFixture('canvas');
+    ui.element('novelTextArea').value = shotTable(9) + '| 备注 | 仅制作说明，不是分镜 |\n';
+    ui.element('novelShotCount').value = '9';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 9);
+    assert.equal(requests.length, 3);
+    assert.ok(requests.every(payload => payload.message.includes('\n分镜表：\n')));
+    assert.match(ui.context.lastImportedMarkdown, /仅制作说明/);
+});
+
+test('a TSV storyboard table accepts a plain episode title', async () => {
+    const { ui } = tableFixture('smart-canvas');
+    ui.element('novelTextArea').value = 'E02 分镜表\n' + renderedShotTable(9);
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 9);
+    assert.match(ui.element('novelProgressText').textContent, /分镜完成：1 章，9 个镜头/);
+});
+
+test('the i18n module loader refreshes the cache for storyboard table diagnostics', () => {
+    const loader = readFileSync(path.join(root, 'static/js/i18n.js'), 'utf8');
+    const version = loader.match(/const VERSION = '([^']+)'/)?.[1] || '';
+    const tuple = value => value.split('.').map(Number);
+    assert.ok(tuple(version) >= tuple('2026.12.18.1'), `stale i18n loader version: ${version}`);
+});
+
+test('a manual count equal to the detected table rows imports normally', async () => {
+    const { ui, requests } = tableFixture('canvas');
+    ui.element('novelTextArea').value = shotTable(9);
+    ui.element('novelShotCount').value = '9';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 9);
+    assert.equal(requests.length, 3);
+    assert.match(ui.element('novelProgressText').textContent, /分镜完成/);
+});
+
+test('a manual count that disagrees with a detected table is rejected before any model call', async () => {
+    const { ui, requests } = tableFixture('canvas');
+    ui.element('novelTextArea').value = shotTable(9);
+    ui.element('novelShotCount').value = '5';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(requests.length, 0);
+    assert.equal(ui.shots().length, 0);
+    assert.match(ui.element('novelProgressText').textContent, /分镜表共 9 行/);
+    assert.match(ui.element('novelProgressText').textContent, /不一致/);
+});
+
+test('a twenty-row table splits into five batches and completes in one run', async () => {
+    const { ui, requests } = tableFixture('canvas');
+    ui.element('novelTextArea').value = shotTable(20);
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 20);
+    assert.equal(requests.length, 5);
+    assert.deepEqual(requests.map(payload => payload.message.match(/镜头编号：([^。]+)/)[1]),
+        ['1、2、3、4', '5、6、7、8', '9、10、11、12', '13、14、15、16', '17、18、19、20']);
+});
+
+test('a failed middle table batch pauses and resumes with only its missing numbers', async () => {
+    const requests = [];
+    const ui = fixture('smart-canvas', async (url, options) => {
+        if (!options) return reply(200, { max_message_chars: 20000 });
+        const payload = JSON.parse(options.body);
+        requests.push(payload);
+        const numbers = payload.message.match(/镜头编号：([0-9、]+)。/)[1].split('、').map(Number);
+        if (numbers[0] === 5 && requests.length === 2) {
+            const partial = storyboard(1);
+            partial.shots[0].shot_number = 5;
+            return reply(200, { text: JSON.stringify(partial), diagnostics: { finish_reason: 'stop' } });
+        }
+        const result = storyboard(numbers.length);
+        result.shots.forEach((shot, i) => { shot.shot_number = numbers[i]; });
+        return reply(200, { text: JSON.stringify(result), diagnostics: { finish_reason: 'stop' } });
+    });
+    ui.element('novelTextArea').value = shotTable(9);
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(ui.shots().length, 0, 'the chapter is not persisted until every batch passes');
+    assert.match(ui.element('novelProgressText').textContent, /待补镜头：6、7、8/);
+    assert.equal(requests.length, 2);
+
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(requests.length, 4);
+    assert.equal(requests[2].message.match(/镜头编号：([^。]+)/)[1], '6、7、8', 'shot 5 was accepted and is not re-requested');
+    assert.equal(requests[3].message.match(/镜头编号：([^。]+)/)[1], '9');
+    assert.equal(ui.shots().length, 9);
+});
+
+test('prose followed by a small table still uses the prose planner', async () => {
+    const { ui, requests } = tableFixture('canvas');
+    const prose = '林舟沿河而行，观察两岸灯火。'.repeat(60);
+    ui.element('novelTextArea').value = `第一章 夜河\n${prose}\n\n${shotTable(3)}`;
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.ok(requests.length >= 1);
+    assert.ok(requests.every(payload => payload.message.includes('\n正文：\n')), 'the prose planner labels the body 正文');
+    assert.match(requests[0].message, /夜河/);
+    assert.match(ui.element('novelProgressText').textContent, /分镜完成/);
+});
+
+test('pipe-containing prose after a shot table is not silently discarded as a table note', async () => {
+    const { ui, requests } = tableFixture('canvas');
+    ui.element('novelTextArea').value = shotTable(3) + '\n后记 | 这是正文，必须继续按正文规划\n';
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.ok(requests.length >= 1);
+    assert.ok(requests.every(payload => payload.message.includes('\n正文：\n')));
+    assert.ok(requests.every(payload => !payload.message.includes('\n分镜表：\n')));
+    assert.match(requests[0].message, /这是正文，必须继续按正文规划/);
+});
+
+test('an oversized table row fails fast with an actionable local error', async () => {
+    let modelRequests = 0;
+    const ui = fixture('canvas', async (url, options) => {
+        if (!options) return reply(200, { max_message_chars: 400 });
+        modelRequests++;
+        const payload = JSON.parse(options.body);
+        const numbers = payload.message.match(/镜头编号：([0-9、]+)。/)[1].split('、').map(Number);
+        const result = storyboard(numbers.length);
+        result.shots.forEach((shot, i) => { shot.shot_number = numbers[i]; });
+        return reply(200, { text: JSON.stringify(result), diagnostics: { finish_reason: 'stop' } });
+    });
+    const longRow = `| E02-01 | 00:00 | 特写 | ${'炉火'.repeat(80)} | 音效 | 无 |`;
+    ui.element('novelTextArea').value = [
+        '# 分镜表', '',
+        '| 镜号 | 时间码 | 景别运镜 | 画面与动作 | 台词与音效 | 特效 |',
+        '|---|---|---|---|---|---|',
+        longRow,
+    ].join('\n') + '\n';
+    ui.element('novelShotCountMode').value = 'auto';
+    await ui.element('novelStartBtn').onclick();
+    assert.equal(modelRequests, 0, 'the oversized row is rejected locally before any request');
+    assert.equal(ui.shots().length, 0);
+    assert.match(ui.element('novelProgressText').textContent, /第 1 行/);
+    assert.match(ui.element('novelProgressText').textContent, /请缩短该行/);
+});
